@@ -25,7 +25,8 @@ use mctp::{Eid, Error, MsgIC, MsgType, Result, Tag, TagValue};
 use crate::zerocopy_channel::{FixedChannel, Receiver};
 use embassy_sync::waitqueue::{AtomicWaker, WakerRegistration};
 
-use heapless::{Entry, FnvIndexMap, Vec};
+use heapless::Vec;
+use heapless::index_map::{Entry, FnvIndexMap};
 
 /// Maximum number of listeners per `Router`.
 // TODO sizing is a bit arbitrary. They don't take up much space.

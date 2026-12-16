@@ -307,7 +307,7 @@ impl<const N: usize> TryFrom<&[u8]> for AsciiString<N> {
     ///
     /// No null terminating byte is added, it should be provided by the caller.
     fn try_from(v: &[u8]) -> Result<Self, Self::Error> {
-        Ok(Self(VecWrap(heapless::Vec::from_slice(v)?)))
+        Ok(Self(VecWrap(heapless::Vec::from_slice(v).map_err(|_| ())?)))
     }
 }
 
@@ -318,7 +318,7 @@ impl<const N: usize> TryFrom<&str> for AsciiString<N> {
     ///
     /// A null terminating byte is added.
     fn try_from(v: &str) -> Result<Self, Self::Error> {
-        let mut h = heapless::Vec::from_slice(v.as_bytes())?;
+        let mut h = heapless::Vec::from_slice(v.as_bytes()).map_err(|_| ())?;
         h.push(0x00).map_err(|_| ())?;
         Ok(Self(VecWrap(h)))
     }

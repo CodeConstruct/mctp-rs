@@ -51,7 +51,7 @@ extern crate std;
 /// released.
 pub use heapless::Vec;
 
-use heapless::{Entry, FnvIndexMap};
+use heapless::index_map::{Entry, FnvIndexMap};
 
 use mctp::{Eid, Error, MCTP_ADDR_NULL, MsgIC, MsgType, Result, Tag, TagValue};
 
@@ -412,7 +412,7 @@ impl Stack {
                         Entry::Occupied(e) => {
                             if e.get().expiry_stamp.is_some() {
                                 trace!("remove flow");
-                                e.remove();
+                                e.swap_remove();
                             }
                         }
                         Entry::Vacant(_) => {
@@ -645,7 +645,7 @@ impl Stack {
             }
         }
 
-        self.flows.remove(&(source, tv));
+        self.flows.swap_remove(&(source, tv));
     }
 
     pub fn cancel_flow_bycookie(&mut self, cookie: AppCookie) {
