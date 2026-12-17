@@ -11,7 +11,7 @@ categories = ["network-programming", "embedded", "hardware-support", "no-std"]
 [dependencies]
 crc = { workspace = true }
 defmt = { workspace = true, optional = true }
-embassy-sync = { version = "0.7", optional = true }
+embassy-sync = { version = "0.9", optional = true }
 embedded-io.workspace = true
 embedded-io-async.workspace = true
 heapless = { workspace = true }
