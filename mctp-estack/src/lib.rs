@@ -786,8 +786,71 @@ pub(crate) mod fmt {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     // TODO:
     // back to back fragmenter/reassembler
 
     // back to back stacks?
+
+    const OWN_EID: Eid = Eid(10);
+    const PEER_EID: Eid = Eid(9);
+
+    /// Returns a MCTP packet from PEER_EID to OWN_EID, tag owner set.
+    fn packet(
+        som: bool,
+        eom: bool,
+        seq: u8,
+        tag: u8,
+        payload: &[u8],
+    ) -> Vec<u8, 64> {
+        let header = MctpHeader {
+            dest: OWN_EID,
+            src: PEER_EID,
+            seq,
+            som,
+            eom,
+            tag: Tag::Owned(TagValue(tag)),
+        };
+        let mut p = Vec::new();
+        p.extend_from_slice(&header.encode().unwrap()).unwrap();
+        p.extend_from_slice(payload).unwrap();
+        p
+    }
+
+    #[test]
+    fn receive_bad_seq_releases_reassembler() {
+        let mut stack = Stack::new(OWN_EID, 0);
+
+        let p = packet(true, false, 0, 1, &[0x01, 0xaa]);
+        assert!(stack.receive(&p).unwrap().is_none());
+        // Wrong sequence number fails the reassembly
+        let p = packet(false, false, 2, 1, &[0xbb]);
+        assert!(stack.receive(&p).is_err());
+
+        // The same flow can start a new message
+        let p = packet(true, true, 0, 1, &[0x01, 0xcc]);
+        let msg = stack.receive(&p).unwrap().unwrap();
+        assert_eq!(msg.payload, &[0xcc]);
+        drop(msg);
+        stack.update(0).unwrap();
+    }
+
+    #[test]
+    fn receive_short_som_releases_reassembler() {
+        let mut stack = Stack::new(OWN_EID, 0);
+
+        // SOM packets missing the message type byte
+        for tag in 0..(config::NUM_RECEIVE as u8 + 1) {
+            let p = packet(true, false, 0, tag % 8, &[]);
+            assert!(stack.receive(&p).is_err());
+        }
+
+        // Reassemblers are still available
+        let p = packet(true, true, 0, 1, &[0x01, 0xcc]);
+        let msg = stack.receive(&p).unwrap().unwrap();
+        assert_eq!(msg.payload, &[0xcc]);
+        drop(msg);
+        stack.update(0).unwrap();
+    }
 }
