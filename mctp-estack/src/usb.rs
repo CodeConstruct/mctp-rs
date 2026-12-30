@@ -11,7 +11,9 @@
 
 #![allow(unused)]
 
-use crate::{AppCookie, MAX_PAYLOAD, MctpMessage, SendOutput, Stack};
+use crate::{
+    AppCookie, MAX_PAYLOAD, MctpHeader, MctpMessage, SendOutput, Stack,
+};
 use heapless::Vec;
 use mctp::{Eid, Error, MsgIC, MsgType, Result, Tag};
 
@@ -110,7 +112,8 @@ impl MctpUsbHandler {
             tag,
             true,
             ic,
-            Some(MCTP_USB_MTU_MAX),
+            // Fragmenter MTU excludes the MCTP header
+            Some(MCTP_USB_MTU_MAX - MctpHeader::LEN),
             cookie,
         );
         let mut fragmenter = match res {
@@ -161,5 +164,47 @@ impl MctpUsbHandler {
 impl Default for MctpUsbHandler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Xfers(std::vec::Vec<std::vec::Vec<u8>>);
+
+    impl MctpUsbXfer for Xfers {
+        fn send_xfer(&mut self, buf: &[u8]) -> Result<()> {
+            self.0.push(buf.to_vec());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn send_max_mtu() {
+        let mut stack = Stack::new(Eid(10), 0);
+        let mut handler = MctpUsbHandler::new();
+        let mut xfers = Xfers(std::vec::Vec::new());
+        let msg = [0x55u8; 600];
+        let r = handler.send_fill(
+            Eid(9),
+            MsgType(0x7e),
+            None,
+            MsgIC(false),
+            None,
+            &mut xfers,
+            &mut stack,
+            |m| m.extend_from_slice(&msg).ok(),
+        );
+        assert!(matches!(r, SendOutput::Complete { .. }));
+
+        let mut total = 0;
+        for x in xfers.0 {
+            let (packet, rem) = MctpUsbHandler::decode(&x).unwrap();
+            assert!(rem.is_empty());
+            total += packet.len() - MctpHeader::LEN;
+        }
+        // Includes the message type byte
+        assert_eq!(total, msg.len() + 1);
     }
 }
