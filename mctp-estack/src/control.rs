@@ -272,7 +272,7 @@ pub fn respond_get_eid<'a>(
         medium_specific,
     ];
 
-    let rsp_buf = &mut rsp_buf[0..body.len()];
+    let rsp_buf = rsp_buf.get_mut(..body.len()).ok_or(CompletionCode::ERROR)?;
     rsp_buf.clone_from_slice(&body);
     req.new_resp(rsp_buf)
 }
@@ -336,7 +336,7 @@ pub fn respond_set_eid<'a>(
         current_eid.0,
         pool_size,
     ];
-    let rsp_buf = &mut rsp_buf[0..body.len()];
+    let rsp_buf = rsp_buf.get_mut(..body.len()).ok_or(CompletionCode::ERROR)?;
     rsp_buf.clone_from_slice(&body);
     req.new_resp(rsp_buf)
 }
@@ -355,7 +355,7 @@ pub fn respond_get_uuid<'a>(
     body[0] = CompletionCode::SUCCESS.into();
     body[1..].clone_from_slice(uuid.as_bytes());
 
-    let rsp_buf = &mut rsp_buf[0..body.len()];
+    let rsp_buf = rsp_buf.get_mut(..body.len()).ok_or(CompletionCode::ERROR)?;
     rsp_buf.clone_from_slice(&body);
     req.new_resp(rsp_buf)
 }
@@ -402,7 +402,7 @@ pub fn respond_error<'a>(
         return Err(Error::BadArgument);
     }
     let body = [err.into()];
-    let rsp_buf = &mut rsp_buf[0..body.len()];
+    let rsp_buf = rsp_buf.get_mut(..body.len()).ok_or(Error::NoSpace)?;
     rsp_buf.clone_from_slice(&body);
     req.new_resp(rsp_buf)
         .map_err(|_| mctp::Error::InternalError)
@@ -588,5 +588,32 @@ mod tests {
                 assert_eq!(hdr, h2);
             }
         }
+    }
+
+    #[test]
+    fn respond_short_buf() {
+        let uuid = Uuid::from_bytes([0x11; 16]);
+        let eid = Eid(10);
+        let mut rsp_buf = [0u8; 20];
+
+        let req = [0x80, CommandCode::GetEndpointID.into()];
+        let req = MctpControlMsg::from_buf(&req).unwrap();
+        assert!(respond_get_eid(&req, eid, 0, &mut rsp_buf[..3]).is_err());
+        let rsp = respond_get_eid(&req, eid, 0, &mut rsp_buf[..4]).unwrap();
+        assert_eq!(rsp.body, &[0x00, 10, 0x01, 0x00]);
+
+        let req = [0x80, CommandCode::SetEndpointID.into(), 0x00, 10];
+        let req = MctpControlMsg::from_buf(&req).unwrap();
+        assert!(respond_set_eid(&req, true, eid, &mut rsp_buf[..3]).is_err());
+        assert!(respond_set_eid(&req, true, eid, &mut rsp_buf[..4]).is_ok());
+
+        let req = [0x80, CommandCode::GetEndpointUUID.into()];
+        let req = MctpControlMsg::from_buf(&req).unwrap();
+        assert!(respond_get_uuid(&req, uuid, &mut rsp_buf[..16]).is_err());
+        assert!(respond_get_uuid(&req, uuid, &mut rsp_buf[..17]).is_ok());
+
+        let r = respond_unimplemented(&req, &mut rsp_buf[..0]);
+        assert!(matches!(r, Err(Error::NoSpace)));
+        assert!(respond_unimplemented(&req, &mut rsp_buf[..1]).is_ok());
     }
 }
