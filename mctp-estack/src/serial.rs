@@ -7,6 +7,7 @@
 //!
 //! Supporting both `embedded-io` and `embedded-io-async`.
 
+use crate::MctpHeader;
 #[allow(unused)]
 use crate::fmt::{debug, error, info, trace, warn};
 use mctp::{Error, Result};
@@ -228,6 +229,7 @@ impl MctpSerialHandler {
         pkt: &[u8],
         output: &mut impl AsyncWrite,
     ) -> Result<()> {
+        Self::check_send_len(pkt)?;
         Self::frame_to_serial_async(pkt, output)
             .await
             .map_err(|_e| Error::TxFailure)
@@ -239,7 +241,16 @@ impl MctpSerialHandler {
         pkt: &[u8],
         output: &mut impl Write,
     ) -> Result<()> {
+        Self::check_send_len(pkt)?;
         Self::frame_to_serial_sync(pkt, output).map_err(|_e| Error::TxFailure)
+    }
+
+    /// Checks that a packet fits the serial byte count field.
+    fn check_send_len(pkt: &[u8]) -> Result<()> {
+        if pkt.len() <= MctpHeader::LEN || pkt.len() > u8::MAX.into() {
+            return Err(Error::BadArgument);
+        }
+        Ok(())
     }
 
     /// Frame a MCTP packet into a serial frame, writing to `output`.
@@ -416,6 +427,23 @@ mod tests {
         start_log();
         for payload in TEST_DATA_ROUNTRIP {
             do_roundtrip_sync(payload)
+        }
+    }
+
+    #[test]
+    fn send_bad_length() {
+        let mut h = MctpSerialHandler::new();
+        for len in [0, 4, 256, 300] {
+            let pkt = vec![0x01; len];
+            let mut out = vec![];
+            let r = h.send_sync(&pkt, &mut out);
+            assert!(matches!(r, Err(Error::BadArgument)));
+            assert!(out.is_empty());
+
+            let mut s = FromFutures::new(&mut out);
+            let r = smol::block_on(h.send_async(&pkt, &mut s));
+            assert!(matches!(r, Err(Error::BadArgument)));
+            assert!(out.is_empty());
         }
     }
 
