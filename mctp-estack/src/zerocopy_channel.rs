@@ -10,6 +10,7 @@
  * plus 
  * 0ab37d4dbdcf ("embassy-sync: zerocopy Channel sender()/receiver()")
  * e9db18bf5051 ("embassy-sync: Add zerocopy_channel::FixedChannel")
+ * d430bfde0b70 ("sync/zerocopy_channel: make Send/Sync follow T: Send")
  */
 
 #![allow(unsafe_code)]
@@ -130,8 +131,10 @@ impl<T> BufferPtr<T> {
     }
 }
 
-unsafe impl<T> Send for BufferPtr<T> {}
-unsafe impl<T> Sync for BufferPtr<T> {}
+// The channel moves exclusive access to the slots between the sender and the receiver, which can
+// be on different threads. It never shares a `&T`.
+unsafe impl<T: Send> Send for BufferPtr<T> {}
+unsafe impl<T: Send> Sync for BufferPtr<T> {}
 
 /// A bounded zero-copy channel for communicating between asynchronous tasks
 /// with backpressure. Uses a borrowed buffer.
@@ -146,7 +149,7 @@ unsafe impl<T> Sync for BufferPtr<T> {}
 /// an `&mut T`.
 pub struct Channel<'a, M: RawMutex, T> {
     channel: ChannelInner<M, T>,
-    phantom: PhantomData<&'a mut T>,
+    phantom: PhantomData<&'a ()>,
 }
 
 impl<'a, M: RawMutex, T> Channel<'a, M, T> {
@@ -227,13 +230,13 @@ pub struct FixedChannel<M: RawMutex, T, const N: usize> {
 // The storage is safe from aliasing because only a single Sender or Reciver
 // can access any array element at a time.
 //
-// It is safe to implement Sync and Safe because any Sender or Receiver will
+// It is safe to implement Sync because any Sender or Receiver will
 // borrow from the ChannelInner (having the same lifetime as storage), and storage
-// is only manipulated through Sender and Receiver.
+// is only manipulated through Sender and Receiver. As with BufferPtr, this
+// requires T: Send. Send is derived from UnsafeCell, which is Send if T: Send.
 #[repr(transparent)]
 struct Storage<T, const N: usize>(UnsafeCell<[T; N]>);
-unsafe impl<T, const N: usize> Sync for Storage<T, N> {}
-unsafe impl<T, const N: usize> Send for Storage<T, N> {}
+unsafe impl<T: Send, const N: usize> Sync for Storage<T, N> {}
 
 impl<M: RawMutex, T: Default, const N: usize> FixedChannel<M, T, N> {
     /// Initialize a new [`FixedChannel`].
