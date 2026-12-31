@@ -538,3 +538,36 @@ fn router_drop_cleanup() {
     };
     ex.run_to_completion(test(ex.sub_runner())).unwrap();
 }
+
+/// Checks that a sender waiting on a full port queue doesn't busy-loop.
+#[test]
+fn router_full_queue_idle() {
+    let mut tops = [PortTop::new(), PortTop::new()];
+    let (routera, _routerb) =
+        routers(&mut tops, &DEFAULT_LOOKUP, &DEFAULT_LOOKUP);
+    let mut port = routera.port(PortId(0)).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+
+    let mut ex = StepExecutor::default();
+    ex.add(async {
+        let mut req = routera.req(Eid(20));
+        // Larger than PORT_TXQUEUE packets
+        let msg = [0x55u8; 1000];
+        req.send(MsgType(0x33), &msg).await.unwrap();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    // The sender should go idle waiting for the port.
+    ex.until_idle_limit_iter(1000).unwrap();
+    assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Draining the port lets the send complete
+    ex.add(async {
+        loop {
+            port.outbound().await;
+            port.outbound_done();
+        }
+    });
+    ex.until_idle_limit_iter(1000).unwrap();
+    assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+}

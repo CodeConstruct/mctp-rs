@@ -7,14 +7,14 @@
 
 #[allow(unused)]
 use crate::fmt::{debug, error, info, trace, warn};
-use crate::util::WakeOnDrop;
 
 use core::cell::RefCell;
 use core::debug_assert;
 use core::future::{Future, poll_fn};
 use core::mem::take;
+use core::ops::{Deref, DerefMut};
 use core::pin::pin;
-use core::task::{Poll, Waker};
+use core::task::{Context, Poll, Waker};
 
 use crate::{
     AppCookie, Fragmenter, MAX_MTU, MctpHeader, MctpMessage, SendOutput, Stack,
@@ -22,8 +22,8 @@ use crate::{
 };
 use mctp::{Eid, Error, MsgIC, MsgType, Result, Tag, TagValue};
 
-use crate::zerocopy_channel::{FixedChannel, Receiver};
-use embassy_sync::waitqueue::{AtomicWaker, WakerRegistration};
+use crate::zerocopy_channel::{FixedChannel, Receiver, Sender};
+use embassy_sync::waitqueue::WakerRegistration;
 
 use heapless::Vec;
 use heapless::index_map::{Entry, FnvIndexMap};
@@ -120,14 +120,16 @@ pub struct PortTop {
     channel: FixedChannel<PortRawMutex, PktBuf, { config::PORT_TXQUEUE }>,
     /// Only a single Sender can be created from a FixedChannel at a time.
     /// sender_waker wakes futures waiting for a Sender.
-    sender_waker: AtomicWaker,
+    sender_waker: BlockingMutex<RefCell<WakerRegistration>>,
 }
 
 impl PortTop {
     pub fn new() -> Self {
         Self {
             channel: FixedChannel::new(),
-            sender_waker: AtomicWaker::new(),
+            sender_waker: BlockingMutex::new(RefCell::new(
+                WakerRegistration::new(),
+            )),
         }
     }
 
@@ -139,6 +141,24 @@ impl PortTop {
         self.channel.receiver().map(|packets| Port { packets, id })
     }
 
+    /// Returns a Sender for the channel.
+    ///
+    /// If another Sender exists, registers to be woken when it is dropped.
+    fn poll_sender(&self, cx: &mut Context) -> Poll<PortSender<'_>> {
+        // Hold the lock so that a concurrent PortSender drop can't
+        // wake prior to registering.
+        self.sender_waker.lock(|w| match self.channel.sender() {
+            Some(s) => Poll::Ready(PortSender {
+                sender: Some(s),
+                waker: &self.sender_waker,
+            }),
+            None => {
+                w.borrow_mut().register(cx.waker());
+                Poll::Pending
+            }
+        })
+    }
+
     /// Enqueues a packet.
     ///
     /// Do not call with locks held.
@@ -147,14 +167,7 @@ impl PortTop {
     async fn forward_packet(&self, pkt: &[u8]) -> Result<()> {
         debug_assert!(MctpHeader::decode(pkt).is_ok());
 
-        let mut sender = poll_fn(|cx| match self.channel.sender() {
-            Some(s) => Poll::Ready(WakeOnDrop::new(s, cx.waker())),
-            None => {
-                self.sender_waker.register(cx.waker());
-                Poll::Pending
-            }
-        })
-        .await;
+        let mut sender = poll_fn(|cx| self.poll_sender(cx)).await;
 
         // Get a slot to send
         // With forwarded packets we don't want to block if
@@ -188,12 +201,8 @@ impl PortTop {
         // It shouldn't hold the send_mutex() across an await, since that would block
         // forward_packet().
         poll_fn(|cx| {
-            let mut sender = match self.channel.sender() {
-                Some(s) => WakeOnDrop::new(s, cx.waker()),
-                None => {
-                    self.sender_waker.register(cx.waker());
-                    return Poll::Pending;
-                }
+            let Poll::Ready(mut sender) = self.poll_sender(cx) else {
+                return Poll::Pending;
             };
 
             // Send as much as we can in a loop without blocking.
@@ -231,6 +240,39 @@ impl PortTop {
 impl Default for PortTop {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A Sender for a `PortTop` channel.
+///
+/// Wakes a task waiting in `PortTop::poll_sender()` when dropped.
+struct PortSender<'a> {
+    // Only None during drop()
+    sender: Option<Sender<'a, PortRawMutex, PktBuf>>,
+    waker: &'a BlockingMutex<RefCell<WakerRegistration>>,
+}
+
+impl Drop for PortSender<'_> {
+    fn drop(&mut self) {
+        // Release the Sender prior to waking
+        self.sender = None;
+        self.waker.lock(|w| w.borrow_mut().wake());
+    }
+}
+
+impl<'a> Deref for PortSender<'a> {
+    type Target = Sender<'a, PortRawMutex, PktBuf>;
+
+    fn deref(&self) -> &Self::Target {
+        // OK unwrap, only None during drop()
+        self.sender.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for PortSender<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // OK unwrap, only None during drop()
+        self.sender.as_mut().unwrap()
     }
 }
 
