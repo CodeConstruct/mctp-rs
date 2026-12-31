@@ -3,8 +3,7 @@
 
 /* This is temporarily copied from embassy-sync, with modifications to add 
  * FixedChannel and Channel sender()/receiver(), and with Sender::borrow()
- * and Receiver::borrow() removed. It will be replaced
- * once upstream.
+ * and Receiver::borrow() removed. It will be replaced once upstream.
  * https://github.com/embassy-rs/embassy/pull/4299
  *
  * Based on upstream 6186d111a5c150946ee5b7e9e68d987a38c1a463
@@ -13,6 +12,7 @@
  * e9db18bf5051 ("embassy-sync: Add zerocopy_channel::FixedChannel")
  * d430bfde0b70 ("sync/zerocopy_channel: make Send/Sync follow T: Send")
  * b4a5ff44bf64 ("embassy-sync: remove unsound Sender::clear")
+ * 6ddc320b6878 ("sync/zerocopy_channel: panic on poll after Ready in send()/receive()")
  */
 
 #![allow(unsafe_code)]
@@ -355,11 +355,14 @@ impl<M: RawMutex, T> Sender<'_, M, T> {
 
     /// Asynchronously send a value over the channel.
     pub fn send(&mut self) -> impl Future<Output = &mut T> {
-        poll_fn(|cx| {
+        let mut done = false;
+        poll_fn(move |cx| {
+            assert!(!done, "`send()` future polled after completion");
             self.channel.state.lock(|s| {
                 let s = &mut *s.borrow_mut();
                 match s.push_index() {
                     Some(i) => {
+                        done = true;
                         let r = unsafe { &mut *s.buf.add(i) };
                         Poll::Ready(r)
                     }
@@ -432,11 +435,14 @@ impl<M: RawMutex, T> Receiver<'_, M, T> {
 
     /// Asynchronously receive a value over the channel.
     pub fn receive(&mut self) -> impl Future<Output = &mut T> {
-        poll_fn(|cx| {
+        let mut done = false;
+        poll_fn(move |cx| {
+            assert!(!done, "`receive()` future polled after completion");
             self.channel.state.lock(|s| {
                 let s = &mut *s.borrow_mut();
                 match s.pop_index() {
                     Some(i) => {
+                        done = true;
                         let r = unsafe { &mut *s.buf.add(i) };
                         Poll::Ready(r)
                     }
@@ -604,6 +610,8 @@ mod tests {
     use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
     extern crate std;
     use core::ops::{Deref, DerefMut};
+    use core::pin::pin;
+    use core::task::Waker;
     use std::boxed::Box;
 
     #[test]
@@ -706,6 +714,35 @@ mod tests {
         assert!(r.is_empty());
         s.send_done();
         assert!(!r.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "polled after completion")]
+    fn send_poll_after_ready() {
+        let c = FixedChannel::<NoopRawMutex, u32, 1>::new();
+        let mut s = c.sender().unwrap();
+        let mut fut = pin!(s.send());
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(_a) = fut.as_mut().poll(&mut cx) else {
+            panic!("send() should be ready");
+        };
+        let _ = fut.as_mut().poll(&mut cx);
+    }
+
+    #[test]
+    #[should_panic(expected = "polled after completion")]
+    fn receive_poll_after_ready() {
+        let c = FixedChannel::<NoopRawMutex, u32, 1>::new();
+        let mut s = c.sender().unwrap();
+        *s.try_send().unwrap() = 1;
+        s.send_done();
+        let mut r = c.receiver().unwrap();
+        let mut fut = pin!(r.receive());
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(_a) = fut.as_mut().poll(&mut cx) else {
+            panic!("receive() should be ready");
+        };
+        let _ = fut.as_mut().poll(&mut cx);
     }
 
     #[test]
