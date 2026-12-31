@@ -2,14 +2,17 @@
 /* Copyright (c) Embassy project contributors */
 
 /* This is temporarily copied from embassy-sync, with modifications to add 
- * FixedChannel and Channel sender()/receiver(). It will be replaced
- * once upstream.
+ * FixedChannel and Channel sender()/receiver(), and with Sender::borrow()
+ * and Receiver::borrow() removed. It will be replaced once upstream.
  * https://github.com/embassy-rs/embassy/pull/4299
  *
  * Based on upstream 6186d111a5c150946ee5b7e9e68d987a38c1a463
  * plus 
  * 0ab37d4dbdcf ("embassy-sync: zerocopy Channel sender()/receiver()")
  * e9db18bf5051 ("embassy-sync: Add zerocopy_channel::FixedChannel")
+ * d430bfde0b70 ("sync/zerocopy_channel: make Send/Sync follow T: Send")
+ * b4a5ff44bf64 ("embassy-sync: remove unsound Sender::clear")
+ * 6ddc320b6878 ("sync/zerocopy_channel: panic on poll after Ready in send()/receive()")
  */
 
 #![allow(unsafe_code)]
@@ -68,9 +71,6 @@ impl<M: RawMutex, T> ChannelInner<M, T> {
     }
 
     /// Creates a [`Sender`] and [`Receiver`] from an existing channel.
-    ///
-    /// Further Senders and Receivers can be created through [`Sender::borrow`] and
-    /// [`Receiver::borrow`] respectively.
     pub fn split(&mut self) -> (Sender<'_, M, T>, Receiver<'_, M, T>) {
         let mut s = self.state.get_mut().borrow_mut();
         // We can unconditionally add a sender/receiver since
@@ -130,8 +130,10 @@ impl<T> BufferPtr<T> {
     }
 }
 
-unsafe impl<T> Send for BufferPtr<T> {}
-unsafe impl<T> Sync for BufferPtr<T> {}
+// The channel moves exclusive access to the slots between the sender and the receiver, which can
+// be on different threads. It never shares a `&T`.
+unsafe impl<T: Send> Send for BufferPtr<T> {}
+unsafe impl<T: Send> Sync for BufferPtr<T> {}
 
 /// A bounded zero-copy channel for communicating between asynchronous tasks
 /// with backpressure. Uses a borrowed buffer.
@@ -146,7 +148,7 @@ unsafe impl<T> Sync for BufferPtr<T> {}
 /// an `&mut T`.
 pub struct Channel<'a, M: RawMutex, T> {
     channel: ChannelInner<M, T>,
-    phantom: PhantomData<&'a mut T>,
+    phantom: PhantomData<&'a ()>,
 }
 
 impl<'a, M: RawMutex, T> Channel<'a, M, T> {
@@ -162,9 +164,6 @@ impl<'a, M: RawMutex, T> Channel<'a, M, T> {
     }
 
     /// Creates a [`Sender`] and [`Receiver`] from an existing channel.
-    ///
-    /// Further Senders and Receivers can be created through [`Sender::borrow`] and
-    /// [`Receiver::borrow`] respectively.
     pub fn split(&mut self) -> (Sender<'_, M, T>, Receiver<'_, M, T>) {
         self.channel.split()
     }
@@ -227,13 +226,13 @@ pub struct FixedChannel<M: RawMutex, T, const N: usize> {
 // The storage is safe from aliasing because only a single Sender or Reciver
 // can access any array element at a time.
 //
-// It is safe to implement Sync and Safe because any Sender or Receiver will
+// It is safe to implement Sync because any Sender or Receiver will
 // borrow from the ChannelInner (having the same lifetime as storage), and storage
-// is only manipulated through Sender and Receiver.
+// is only manipulated through Sender and Receiver. As with BufferPtr, this
+// requires T: Send. Send is derived from UnsafeCell, which is Send if T: Send.
 #[repr(transparent)]
 struct Storage<T, const N: usize>(UnsafeCell<[T; N]>);
-unsafe impl<T, const N: usize> Sync for Storage<T, N> {}
-unsafe impl<T, const N: usize> Send for Storage<T, N> {}
+unsafe impl<T: Send, const N: usize> Sync for Storage<T, N> {}
 
 impl<M: RawMutex, T: Default, const N: usize> FixedChannel<M, T, N> {
     /// Initialize a new [`FixedChannel`].
@@ -281,9 +280,6 @@ impl<M: RawMutex, T, const N: usize> FixedChannel<M, T, N> {
     }
 
     /// Creates a [`Sender`] and [`Receiver`] from an existing channel.
-    ///
-    /// Further Senders and Receivers can be created through [`Sender::borrow`] and
-    /// [`Receiver::borrow`] respectively.
     pub fn split(&mut self) -> (Sender<'_, M, T>, Receiver<'_, M, T>) {
         self.update_ptr();
         self.channel.split()
@@ -332,11 +328,6 @@ pub struct Sender<'a, M: RawMutex, T> {
 }
 
 impl<M: RawMutex, T> Sender<'_, M, T> {
-    /// Creates one further [`Sender`] over the same channel.
-    pub fn borrow(&mut self) -> Sender<'_, M, T> {
-        Sender { channel: self.channel }
-    }
-
     /// Attempts to send a value over the channel.
     pub fn try_send(&mut self) -> Option<&mut T> {
         self.channel.state.lock(|s| {
@@ -364,11 +355,14 @@ impl<M: RawMutex, T> Sender<'_, M, T> {
 
     /// Asynchronously send a value over the channel.
     pub fn send(&mut self) -> impl Future<Output = &mut T> {
-        poll_fn(|cx| {
+        let mut done = false;
+        poll_fn(move |cx| {
+            assert!(!done, "`send()` future polled after completion");
             self.channel.state.lock(|s| {
                 let s = &mut *s.borrow_mut();
                 match s.push_index() {
                     Some(i) => {
+                        done = true;
                         let r = unsafe { &mut *s.buf.add(i) };
                         Poll::Ready(r)
                     }
@@ -384,13 +378,6 @@ impl<M: RawMutex, T> Sender<'_, M, T> {
     /// Notify the channel that the sending of the value has been finalized.
     pub fn send_done(&mut self) {
         self.channel.state.lock(|s| s.borrow_mut().push_done())
-    }
-
-    /// Clears all elements in the channel.
-    pub fn clear(&mut self) {
-        self.channel.state.lock(|s| {
-            s.borrow_mut().clear();
-        });
     }
 
     /// Returns the number of elements currently in the channel.
@@ -421,11 +408,6 @@ pub struct Receiver<'a, M: RawMutex, T> {
 }
 
 impl<M: RawMutex, T> Receiver<'_, M, T> {
-    /// Creates one further [`Receiver`] over the same channel.
-    pub fn borrow(&mut self) -> Receiver<'_, M, T> {
-        Receiver { channel: self.channel }
-    }
-
     /// Attempts to receive a value over the channel.
     pub fn try_receive(&mut self) -> Option<&mut T> {
         self.channel.state.lock(|s| {
@@ -453,11 +435,14 @@ impl<M: RawMutex, T> Receiver<'_, M, T> {
 
     /// Asynchronously receive a value over the channel.
     pub fn receive(&mut self) -> impl Future<Output = &mut T> {
-        poll_fn(|cx| {
+        let mut done = false;
+        poll_fn(move |cx| {
+            assert!(!done, "`receive()` future polled after completion");
             self.channel.state.lock(|s| {
                 let s = &mut *s.borrow_mut();
                 match s.pop_index() {
                     Some(i) => {
+                        done = true;
                         let r = unsafe { &mut *s.buf.add(i) };
                         Poll::Ready(r)
                     }
@@ -625,6 +610,8 @@ mod tests {
     use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
     extern crate std;
     use core::ops::{Deref, DerefMut};
+    use core::pin::pin;
+    use core::task::Waker;
     use std::boxed::Box;
 
     #[test]
@@ -727,6 +714,35 @@ mod tests {
         assert!(r.is_empty());
         s.send_done();
         assert!(!r.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "polled after completion")]
+    fn send_poll_after_ready() {
+        let c = FixedChannel::<NoopRawMutex, u32, 1>::new();
+        let mut s = c.sender().unwrap();
+        let mut fut = pin!(s.send());
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(_a) = fut.as_mut().poll(&mut cx) else {
+            panic!("send() should be ready");
+        };
+        let _ = fut.as_mut().poll(&mut cx);
+    }
+
+    #[test]
+    #[should_panic(expected = "polled after completion")]
+    fn receive_poll_after_ready() {
+        let c = FixedChannel::<NoopRawMutex, u32, 1>::new();
+        let mut s = c.sender().unwrap();
+        *s.try_send().unwrap() = 1;
+        s.send_done();
+        let mut r = c.receiver().unwrap();
+        let mut fut = pin!(r.receive());
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(_a) = fut.as_mut().poll(&mut cx) else {
+            panic!("receive() should be ready");
+        };
+        let _ = fut.as_mut().poll(&mut cx);
     }
 
     #[test]
