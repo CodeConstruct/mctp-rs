@@ -21,8 +21,8 @@ enum State {
         typ: MsgType,
         ic: MsgIC,
     },
-    /// An error must be returned whenver Bad state is set,
-    /// and the caller will dispose of the Reassembler.
+    /// An error must be returned whenver Bad state is set.
+    /// `receive()` will then release the Reassembler.
     Bad,
     /// Reassembler is not used at all.
     Unused,
@@ -100,12 +100,35 @@ impl Reassembler {
     ///
     /// Returns `Ok(Some(_))` when a full message is reassembled.
     /// Returns `Ok(None)` on success when the message is incomplete.
+    ///
+    /// On failure the Reassembler is released if the message
+    /// can't continue.
     pub fn receive<'f, const N: usize>(
         &'f mut self,
         packet: &[u8],
         message: &'f mut Vec<u8, N>,
         stamp: EventStamp,
     ) -> Result<Option<MctpMessage<'f>>> {
+        match self.receive_packet(packet, message, stamp) {
+            Ok(true) => Ok(Some(self.message(message)?)),
+            Ok(false) => Ok(None),
+            Err(e) => {
+                // New is only left after a failed initial packet.
+                if matches!(self.state, State::Bad | State::New) {
+                    self.set_unused();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Returns `Ok(true)` when the message is complete.
+    fn receive_packet<const N: usize>(
+        &mut self,
+        packet: &[u8],
+        message: &mut Vec<u8, N>,
+        stamp: EventStamp,
+    ) -> Result<bool> {
         if !self.matches_packet(packet) {
             // Callers should have already checked matches_packet().
             // This should be a cheap check (or optimised away?) but
@@ -169,10 +192,10 @@ impl Reassembler {
             self.state = State::Done { typ, ic };
             self.stamp = stamp;
             trace!("message reassembly complete, len {}", message.len());
-            return Ok(Some(self.message(message)?));
+            return Ok(true);
         }
 
-        Ok(None)
+        Ok(false)
     }
 
     /// Must be called in Done state
