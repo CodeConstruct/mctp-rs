@@ -11,6 +11,7 @@
  * 0ab37d4dbdcf ("embassy-sync: zerocopy Channel sender()/receiver()")
  * e9db18bf5051 ("embassy-sync: Add zerocopy_channel::FixedChannel")
  * d430bfde0b70 ("sync/zerocopy_channel: make Send/Sync follow T: Send")
+ * b4a5ff44bf64 ("embassy-sync: remove unsound Sender::clear")
  */
 
 #![allow(unsafe_code)]
@@ -387,13 +388,6 @@ impl<M: RawMutex, T> Sender<'_, M, T> {
     /// Notify the channel that the sending of the value has been finalized.
     pub fn send_done(&mut self) {
         self.channel.state.lock(|s| s.borrow_mut().push_done())
-    }
-
-    /// Clears all elements in the channel.
-    pub fn clear(&mut self) {
-        self.channel.state.lock(|s| {
-            s.borrow_mut().clear();
-        });
     }
 
     /// Returns the number of elements currently in the channel.
