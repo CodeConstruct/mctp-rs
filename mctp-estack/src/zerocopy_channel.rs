@@ -2,7 +2,8 @@
 /* Copyright (c) Embassy project contributors */
 
 /* This is temporarily copied from embassy-sync, with modifications to add 
- * FixedChannel and Channel sender()/receiver(). It will be replaced
+ * FixedChannel and Channel sender()/receiver(), and with Sender::borrow()
+ * and Receiver::borrow() removed. It will be replaced
  * once upstream.
  * https://github.com/embassy-rs/embassy/pull/4299
  *
@@ -70,9 +71,6 @@ impl<M: RawMutex, T> ChannelInner<M, T> {
     }
 
     /// Creates a [`Sender`] and [`Receiver`] from an existing channel.
-    ///
-    /// Further Senders and Receivers can be created through [`Sender::borrow`] and
-    /// [`Receiver::borrow`] respectively.
     pub fn split(&mut self) -> (Sender<'_, M, T>, Receiver<'_, M, T>) {
         let mut s = self.state.get_mut().borrow_mut();
         // We can unconditionally add a sender/receiver since
@@ -166,9 +164,6 @@ impl<'a, M: RawMutex, T> Channel<'a, M, T> {
     }
 
     /// Creates a [`Sender`] and [`Receiver`] from an existing channel.
-    ///
-    /// Further Senders and Receivers can be created through [`Sender::borrow`] and
-    /// [`Receiver::borrow`] respectively.
     pub fn split(&mut self) -> (Sender<'_, M, T>, Receiver<'_, M, T>) {
         self.channel.split()
     }
@@ -285,9 +280,6 @@ impl<M: RawMutex, T, const N: usize> FixedChannel<M, T, N> {
     }
 
     /// Creates a [`Sender`] and [`Receiver`] from an existing channel.
-    ///
-    /// Further Senders and Receivers can be created through [`Sender::borrow`] and
-    /// [`Receiver::borrow`] respectively.
     pub fn split(&mut self) -> (Sender<'_, M, T>, Receiver<'_, M, T>) {
         self.update_ptr();
         self.channel.split()
@@ -336,11 +328,6 @@ pub struct Sender<'a, M: RawMutex, T> {
 }
 
 impl<M: RawMutex, T> Sender<'_, M, T> {
-    /// Creates one further [`Sender`] over the same channel.
-    pub fn borrow(&mut self) -> Sender<'_, M, T> {
-        Sender { channel: self.channel }
-    }
-
     /// Attempts to send a value over the channel.
     pub fn try_send(&mut self) -> Option<&mut T> {
         self.channel.state.lock(|s| {
@@ -418,11 +405,6 @@ pub struct Receiver<'a, M: RawMutex, T> {
 }
 
 impl<M: RawMutex, T> Receiver<'_, M, T> {
-    /// Creates one further [`Receiver`] over the same channel.
-    pub fn borrow(&mut self) -> Receiver<'_, M, T> {
-        Receiver { channel: self.channel }
-    }
-
     /// Attempts to receive a value over the channel.
     pub fn try_receive(&mut self) -> Option<&mut T> {
         self.channel.state.lock(|s| {
