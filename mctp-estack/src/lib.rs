@@ -336,6 +336,19 @@ impl Stack {
         mtu: Option<usize>,
         cookie: Option<AppCookie>,
     ) -> Result<Fragmenter> {
+        // Check arguments before a flow is added. Also checked
+        // by Fragmenter::new().
+        if let Some(tag) = tag
+            && tag.tag().0 > mctp::MCTP_TAG_MAX
+        {
+            return Err(Error::InvalidInput);
+        }
+        let frag_mtu = mtu.unwrap_or(mctp::MCTP_MIN_MTU);
+        if frag_mtu < mctp::MCTP_MIN_MTU {
+            debug!("mtu too small");
+            return Err(Error::BadArgument);
+        }
+
         // Add an entry to the flow table for owned tags
         let tag = match tag {
             None => {
@@ -350,9 +363,6 @@ impl Stack {
             }
             Some(Tag::Unowned(tv)) => Tag::Unowned(tv),
         };
-
-        let frag_mtu = mtu.unwrap_or(mctp::MCTP_MIN_MTU);
-        // mtu size checked by Fragmenter::new()
 
         // Vary the starting seq
         self.next_seq = (self.next_seq + 1) & mctp::MCTP_SEQ_MASK;
@@ -786,8 +796,37 @@ pub(crate) mod fmt {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     // TODO:
     // back to back fragmenter/reassembler
 
     // back to back stacks?
+
+    #[test]
+    fn start_send_bad_args_no_flow() {
+        let mut stack = Stack::new(Eid(10), 0);
+        let dest = Eid(9);
+        let typ = MsgType(0x7e);
+        let ic = MsgIC(false);
+
+        // Invalid tag value
+        let tag = Some(Tag::Owned(TagValue(8)));
+        let r = stack.start_send(dest, typ, tag, false, ic, None, None);
+        assert!(matches!(r, Err(Error::InvalidInput)));
+
+        // MTU too small
+        let tag = Some(Tag::Owned(TagValue(1)));
+        let r = stack.start_send(dest, typ, tag, false, ic, Some(10), None);
+        assert!(matches!(r, Err(Error::BadArgument)));
+        let r = stack.start_send(dest, typ, None, true, ic, Some(10), None);
+        assert!(matches!(r, Err(Error::BadArgument)));
+
+        assert!(stack.flows.is_empty());
+
+        // Tag allocation still works
+        stack
+            .start_send(dest, typ, None, true, ic, None, None)
+            .unwrap();
+    }
 }
