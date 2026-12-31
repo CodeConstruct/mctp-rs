@@ -9,7 +9,8 @@
 use crate::fmt::{debug, error, info, trace, warn};
 
 use crate::{
-    AppCookie, Fragmenter, MAX_PAYLOAD, MctpMessage, MsgIC, SendOutput, Stack,
+    AppCookie, Fragmenter, MAX_PAYLOAD, MctpHeader, MctpMessage, MsgIC,
+    SendOutput, Stack,
 };
 use mctp::{Eid, Error, MsgType, Result, Tag};
 
@@ -389,7 +390,8 @@ impl MctpI2cHandler {
             tag,
             true,
             ic,
-            Some(MCTP_I2C_MAXMTU),
+            // Fragmenter MTU excludes the MCTP header
+            Some(MCTP_I2C_MAXMTU - MctpHeader::LEN),
             cookie,
         )?;
         self.send_state = HandlerSendState::Sending {
@@ -445,6 +447,43 @@ mod tests {
         assert!(res.is_err());
         let res = codec.decode(&[0x16, 0x0f], true);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn send_max_mtu() {
+        let mut stack = Stack::new(Eid(10), 0);
+        let send_message = std::boxed::Box::leak(std::boxed::Box::default());
+        let mut handler = MctpI2cHandler::new(0x0A, send_message);
+        let msg = [0x55u8; 600];
+        handler
+            .send_enqueue(
+                Eid(9),
+                MsgType(0x7e),
+                None,
+                MsgIC(false),
+                0x0B,
+                None,
+                &mut stack,
+                |m| m.extend_from_slice(&msg).ok(),
+            )
+            .unwrap();
+
+        let codec = MctpI2cEncap::new(0x0B);
+        let mut buf = [0u8; 300];
+        let mut total = 0;
+        loop {
+            match handler.send_fill(&mut buf) {
+                SendOutput::Packet(p) => {
+                    let (packet, _header) = codec.decode(p, false).unwrap();
+                    assert!(packet.len() <= MCTP_I2C_MAXMTU);
+                    total += packet.len() - MctpHeader::LEN;
+                }
+                SendOutput::Complete { .. } => break,
+                SendOutput::Error { err, .. } => panic!("send failed {err:?}"),
+            }
+        }
+        // Includes the message type byte
+        assert_eq!(total, msg.len() + 1);
     }
 
     #[test]
