@@ -157,6 +157,12 @@ impl MctpSerialHandler {
                 self.rxbuf.push(b).unwrap();
             }
             Pos::ByteCount => {
+                if b == 0 {
+                    // Empty frames are invalid, and the Data state
+                    // requires at least one byte.
+                    self.rxpos = Pos::FrameSearch;
+                    return None;
+                }
                 self.rxcount = b as usize;
                 self.rxbuf.push(b).unwrap();
                 self.rxpos = Pos::Data;
@@ -417,6 +423,27 @@ mod tests {
         for payload in TEST_DATA_ROUNTRIP {
             do_roundtrip_sync(payload)
         }
+    }
+
+    #[test]
+    fn zero_bytecount() {
+        start_log();
+        let mut h = MctpSerialHandler::new();
+        // A frame with a zero byte count followed by more data than
+        // fits in the receive buffer.
+        let mut input = vec![FRAMING_FLAG, MCTP_SERIAL_REVISION, 0x00];
+        input.extend_from_slice(&[0x01; 300]);
+        for b in input {
+            assert!(h.feed_frame(b).is_none());
+        }
+
+        // The handler can still receive a valid frame afterwards
+        let mut esc = vec![];
+        let payload = TEST_DATA_ROUNTRIP[0];
+        MctpSerialHandler::frame_to_serial_sync(payload, &mut esc).unwrap();
+        let mut s = esc.as_slice();
+        let packet = h.recv_sync(&mut s).unwrap();
+        assert_eq!(payload, packet);
     }
 
     proptest! {
